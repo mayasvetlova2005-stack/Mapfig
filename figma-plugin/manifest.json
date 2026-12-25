@@ -1,0 +1,13 @@
+{
+  "name": "QGIS Legend Builder",
+  "id": "0000000000000000000",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma"],
+  "documentAccess": "dynamic-page",
+  "menu": [
+    { "name": "Создать карту с легендой", "command": "create" },
+    { "name": "Обновить масштаб выделенной карты", "command": "refit" }
+  ]
+}

@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 12px/1.4 Inter, system-ui, sans-serif; color: var(--figma-color-text, #222); background: var(--figma-color-bg, #fff); }
+  #app { display: flex; flex-direction: column; height: 100vh; }
+  header { padding: 10px 14px; border-bottom: 1px solid var(--figma-color-border, #ddd); }
+  #stepper { display: flex; gap: 6px; }
+  .st { flex: 1; padding: 6px 8px; border-radius: 6px; background: var(--figma-color-bg-secondary, #f0f0f0); opacity: .6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .st.active { opacity: 1; background: var(--figma-color-bg-brand, #0d99ff); color: #fff; }
+  .st.done { opacity: 1; }
+  main { flex: 1; display: flex; min-height: 0; }
+  #preview { flex: 1.3; background: var(--figma-color-bg-secondary, #eee); display: flex; align-items: center; justify-content: center; padding: 12px; overflow: hidden; }
+  #preview > * { max-width: 100%; max-height: 100%; }
+  #panel { flex: 1; padding: 14px; overflow-y: auto; border-left: 1px solid var(--figma-color-border, #ddd); min-width: 300px; }
+  footer { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--figma-color-border, #ddd); }
+  #msg { flex: 1; font-size: 11px; }
+  #msg.err { color: #d33; } #msg.ok { color: #1a8f3c; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--figma-color-border, #bbb); background: var(--figma-color-bg, #fff); color: inherit; cursor: pointer; }
+  button.primary { background: var(--figma-color-bg-brand, #0d99ff); color: #fff; border-color: transparent; }
+  button:disabled { opacity: .4; cursor: default; }
+  h3 { margin: 0 0 8px; font-size: 13px; }
+  h4 { margin: 14px 0 6px; font-size: 12px; }
+  .hint { color: var(--figma-color-text-secondary, #777); margin: 0 0 10px; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  .row > label { flex: 0 0 120px; color: var(--figma-color-text-secondary, #666); }
+  .row input[type=text], .row input[type=number], .row select { flex: 1; min-width: 0; font: inherit; padding: 4px 6px; border: 1px solid var(--figma-color-border, #ccc); border-radius: 4px; background: transparent; color: inherit; }
+  .row input[type=color] { width: 40px; height: 26px; padding: 0; border: 1px solid var(--figma-color-border, #ccc); background: none; }
+  .layer { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+  .layer .nm { flex: 1; } .layer .tp { color: #888; font-size: 10px; }
+  .grp { margin: 10px 0 2px; font-weight: 600; color: var(--figma-color-text-secondary, #777); font-size: 11px; }
+  .tpls { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+  .tpl { border: 2px solid transparent; border-radius: 6px; background: #fff; padding: 4px; cursor: pointer; }
+  .tpl.sel { border-color: #0d99ff; }
+  .ok { color: #1a8f3c; } .warn { color: #c77700; }
+  .box { background: var(--figma-color-bg-secondary, #f5f5f5); padding: 8px 10px; border-radius: 6px; margin: 8px 0; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header><div id="stepper"></div></header>
+  <main><section id="preview"></section><section id="panel"></section></main>
+  <footer>
+    <div id="msg"></div>
+    <button id="back">Назад</button>
+    <button id="next" class="primary">Далее</button>
+  </footer>
+</div>
+
+<script>
+// =====================================================================
+// Состояние
+// =====================================================================
+const $ = (s) => document.querySelector(s);
+const post = (m) => parent.postMessage({ pluginMessage: m }, '*');
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+const STEPS = ['1 · Файл', '2 · Карта', '3 · Выбор', '4 · Оформление', '5 · Расположение'];
+const NAMES = { title: 'Название карты', legend: 'Условные обозначения', north: 'Стрелка на север', scale: 'Масштабная линейка' };
+const MAX_SEG = 5; // максимум делений линейки
+
+const DEFAULT_AREAS = () => ({
+  title:  { x: 0.03, y: 0.03, w: 0.55, h: 0.07 },
+  legend: { x: 0.03, y: 0.52, w: 0.22, h: 0.44 },
+  north:  { x: 0.90, y: 0.03, w: 0.07, h: 0.13 },
+  scale:  { x: 0.60, y: 0.90, w: 0.37, h: 0.07 },
+});
+
+const S = {
+  step: 1, manifest: null, layers: [], sel: new Set(), mapBytes: null, mapUrl: null, img: { w: 0, h: 0 },
+  useNorth: false, useScale: false, useTitle: true,
+  mapTitle: { text: '', color: '#222222' },
+  cfg: {
+    polyShape: 'rect', pointShape: 'source', symW: 30, symH: 16, lineK: 1,
+    fontFamily: 'Inter', fontStyle: 'Regular', fontSize: 14, textColor: '#222222',
+    bg: '#ffffff', bgOpacity: 1, radius: 8, pad: 16, rowGap: 8,
+    title: 'Условные обозначения', titleSize: 16,
+  },
+  north: { tpl: 0, color: '#222222' },
+  scale: { tpl: 0, color: '#222222' },
+  areasRel: DEFAULT_AREAS(),     // расположение элементов — в долях размера карты
+  mapRect: null, selection: null, fonts: { Inter: ['Regular', 'Bold'] },
+  presets: [], barFontK: 1,
+  segments: null, useSegments: false,
+};
+
+// =====================================================================
+// Чтение ZIP (.mapfig) без внешних библиотек
+// =====================================================================
+async function inflate(data) {
+  const ds = new DecompressionStream('deflate-raw');
+  const stream = new Blob([data]).stream().pipeThrough(ds);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function readZip(buf) {
+  const dv = new DataView(buf), u8 = new Uint8Array(buf);
+  let eocd = -1;
+  for (let i = u8.length - 22; i >= 0; i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error('Файл не является ZIP-архивом (.mapfig)');
+  const n = dv.getUint16(eocd + 10, true);
+  let p = dv.getUint32(eocd + 16, true);
+  const files = {};
+  for (let k = 0; k < n; k++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) throw new Error('Повреждён каталог архива');
+    const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true);
+    const nl = dv.getUint16(p + 28, true), el = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true);
+    const lo = dv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl));
+    p += 46 + nl + el + cl;
+    const start = lo + 30 + dv.getUint16(lo + 26, true) + dv.getUint16(lo + 28, true);
+    const data = u8.subarray(start, start + csize);
+    files[name] = method === 0 ? data.slice() : await inflate(data);
+  }
+  return files;
+}
+
+function normSvg(text, w, h) {
+  const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+  const svg = doc.documentElement;
+  if (doc.querySelector('parsererror') || svg.nodeName !== 'svg') throw new Error('Не удалось прочитать векторный слой');
+  let vb = svg.getAttribute('viewBox');
+  if (!vb) vb = '0 0 ' + (parseFloat(svg.getAttribute('width')) || w) + ' ' + (parseFloat(svg.getAttribute('height')) || h);
+  svg.setAttribute('viewBox', vb);
+  svg.setAttribute('width', w); svg.setAttribute('height', h);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  return new XMLSerializer().serializeToString(svg);
+}
+
+// =====================================================================
+// Утилиты раскладки
+// =====================================================================
+const cvs = document.createElement('canvas').getContext('2d');
+function tw(text, size, family, style) {
+  cvs.font = (/italic/i.test(style) ? 'italic ' : '') + (/bold|semi/i.test(style) ? 'bold ' : '') + size + 'px "' + family + '", sans-serif';
+  return cvs.measureText(text).width;
+}
+function boldStyle(family) {
+  const st = S.fonts[family] || [];
+  return st.indexOf('Bold') >= 0 ? 'Bold' : S.cfg.fontStyle;
+}
+function contain(area, iw, ih) {
+  const s = Math.min(area.w / iw, area.h / ih);
+  const w = iw * s, h = ih * s;
+  return { x: area.x + (area.w - w) / 2, y: area.y + (area.h - h) / 2, w, h };
+}
+function scalePrims(prims, s) {
+  return prims.map((p) => {
+    const q = Object.assign({}, p);
+    ['x', 'y', 'w', 'h', 'x1', 'y1', 'x2', 'y2', 'sw', 'rx', 'size'].forEach((k) => { if (q[k] != null) q[k] = p[k] * s; });
+    if (p.dash) q.dash = p.dash.map((d) => d * s);
+    if (p.t === 'svg') q.inner = '<g transform="scale(' + s + ')">' + p.inner + '</g>';
+    return q;
+  });
+}
+function placeIn(area, nat, fit, anchor) {
+  const s = fit === 'none' ? 1 : Math.min(area.w / nat.w, area.h / nat.h);
+  const w = nat.w * s, h = nat.h * s;
+  const tl = anchor === 'tl';
+  return { s, x: tl ? area.x : area.x + (area.w - w) / 2, y: tl ? area.y : area.y + (area.h - h) / 2, w, h };
+}
+function offsetPrim(p, job) {
+  const q = Object.assign({}, p);
+  ['x', 'x1', 'x2'].forEach((k) => { if (q[k] != null) q[k] = p[k] + job.x; });
+  ['y', 'y1', 'y2'].forEach((k) => { if (q[k] != null) q[k] = p[k] + job.y; });
+  return q;
+}
+
+// =====================================================================
+// Примитивы: легенда
+// =====================================================================
+function symbolPrims(st, geom, x, y, w, rowH, c) {
+  const cy = y + rowH / 2;
+  if (geom === 'line') {
+    return [{ t: 'line', x1: x, y1: cy, x2: x + w, y2: cy, stroke: st.stroke || st.fill || '#444444', sw: Math.max(0.5, (st.strokeWidth || 1) * c.lineK), dash: st.dash || null }];
+  }
+  if (geom === 'point') {
+    const shape = c.pointShape === 'source' ? (st.markerShape || 'circle') : c.pointShape;
+    const sz = clamp(st.size || 10, 6, c.symH + 6);
+    const base = { x: x + w / 2 - sz / 2, y: cy - sz / 2, w: sz, h: sz, fill: st.fill || '#888888', fillOp: st.fillOpacity == null ? 1 : st.fillOpacity, stroke: st.stroke, sw: st.strokeWidth || 0, dash: null };
+    if (shape === 'square') return [Object.assign({ t: 'rect', rx: 0 }, base)];
+    if (shape === 'triangle') return [Object.assign({ t: 'tri' }, base)];
+    return [Object.assign({ t: 'ellipse' }, base)];
+  }
+  let rw = w, rx0 = x;
+  if (c.polyShape === 'square') { rw = c.symH; rx0 = x + (w - rw) / 2; }
+  const noPaint = !st.fill && !st.stroke;
+  return [{
+    t: 'rect', x: rx0, y: cy - c.symH / 2, w: rw, h: c.symH,
+    fill: st.fill, fillOp: st.fillOpacity == null ? 1 : st.fillOpacity,
+    stroke: noPaint ? '#888888' : st.stroke, sw: noPaint ? 1 : (st.strokeWidth || 1), rx: c.polyShape === 'rounded' ? 4 : 0, dash: st.dash || null,
+  }];
+}
+
+function buildLegend() {
+  const c = S.cfg, fs = c.fontSize, lh = fs * 1.25, pad = c.pad, gap = c.rowGap;
+  const P = [];
+  let y = pad, maxR = pad * 2 + c.symW + 60;
+  const fam = c.fontFamily, bold = boldStyle(fam);
+  if (c.title.trim()) {
+    P.push({ t: 'text', x: pad, y, text: c.title, size: c.titleSize, family: fam, style: bold, fill: c.textColor });
+    maxR = Math.max(maxR, pad + tw(c.title, c.titleSize, fam, bold));
+    y += c.titleSize * 1.25 + gap * 1.5;
+  }
+  const row = (layer, item, label, ind) => {
+    const rowH = Math.max(c.symH, lh);
+    symbolPrims(item.style, layer.geometryType, pad + ind, y, c.symW, rowH, c).forEach((p) => P.push(p));
+    const tx = pad + ind + c.symW + 10;
+    P.push({ t: 'text', x: tx, y: y + (rowH - lh) / 2, text: label, size: fs, family: fam, style: c.fontStyle, fill: c.textColor });
+    maxR = Math.max(maxR, tx + tw(label, fs, fam, c.fontStyle));
+    y += rowH + gap;
+  };
+  let rows = 0;
+  S.layers.forEach((layer) => {
+    if (!S.sel.has(layer.id)) return;
+    rows++;
+    if (layer.items.length > 1) {
+      P.push({ t: 'text', x: pad, y, text: layer.name, size: fs, family: fam, style: bold, fill: c.textColor });
+      maxR = Math.max(maxR, pad + tw(layer.name, fs, fam, bold));
+      y += lh + gap / 2;
+      layer.items.forEach((it) => row(layer, it, it.label, 8));
+    } else {
+      row(layer, layer.items[0], layer.name, 0);
+    }
+  });
+  const W = maxR + pad, H = rows ? y - gap + pad : y + pad;
+  P.unshift({ t: 'rect', x: 0, y: 0, w: W, h: H, fill: c.bg, fillOp: c.bgOpacity, stroke: null, sw: 0, rx: c.radius, dash: null });
+  return { prims: P, w: W, h: H };
+}
+
+// =====================================================================
+// Примитивы: название карты
+// =====================================================================
+function buildTitle() {
+  const fam = S.cfg.fontFamily, size = 32, style = boldStyle(fam), t = S.mapTitle.text || ' ';
+  return { prims: [{ t: 'text', x: 0, y: 0, text: t, size, family: fam, style, fill: S.mapTitle.color }], w: Math.max(tw(t, size, fam, style), 10), h: size * 1.25 };
+}
+
+// =====================================================================
+// Примитивы: стрелка на север
+// =====================================================================
+const NORTH = [
+  (c) => '<path d="M30 0 L52 62 L30 48 L8 62 Z" fill="' + c + '"/>',
+  (c) => '<path d="M30 0 L8 62 L30 48 Z" fill="' + c + '"/><path d="M30 0 L52 62 L30 48 Z" fill="none" stroke="' + c + '" stroke-width="2" stroke-linejoin="round"/>',
+  (c) => '<circle cx="30" cy="31" r="29" fill="none" stroke="' + c + '" stroke-width="2"/><path d="M30 6 L41 52 L30 44 L19 52 Z" fill="' + c + '"/>',
+];
+function buildNorth(tpl, color) {
+  tpl = tpl == null ? S.north.tpl : tpl; color = color || S.north.color;
+  const rot = (S.manifest && S.manifest.mapRotation) || 0;
+  const fam = S.cfg.fontFamily, nsz = 22, wN = tw('N', nsz, fam, boldStyle(fam));
+  const top = nsz * 1.25 + 2;
+  const inner = '<g transform="rotate(' + rot + ' 30 31)">' + NORTH[tpl](color) + '</g>';
+  return {
+    prims: [
+      { t: 'text', x: (60 - wN) / 2, y: 0, text: 'N', size: nsz, family: fam, style: boldStyle(fam), fill: color },
+      { t: 'svg', x: 0, y: top, w: 60, h: 62, inner },
+    ], w: 60, h: top + 62,
+  };
+}
+
+// =====================================================================
+// Примитивы: масштабная линейка (точная длина, число делений зависит от длины)
+// =====================================================================
+function mapMetersPerFigmaUnit() {
+  const mpp = (S.manifest && S.manifest.metersPerPixel) || 1;
+  const w = S.mapRect ? S.mapRect.w : S.img.w;
+  return mpp * S.img.w / w;
+}
+function niceSteps() {
+  const a = [];
+  for (let e = 0; e <= 7; e++) [1, 2, 5].forEach((m) => a.push(m * Math.pow(10, e)));
+  return a;
+}
+function buildScale(area) {
+  area = area || { w: 260, h: 44 };
+  const col = S.scale.color, fam = S.cfg.fontFamily, st = S.cfg.fontStyle;
+  const fs = clamp(area.h * S.barFontK * 0.28, 6, 28), mpu = mapMetersPerFigmaUnit();
+  const maxL = Math.max(area.w * 0.9 - fs * 3, 10);   // доступная длина отрезка, ед. Figma
+  const minSeg = fs * 3.2;                              // минимальная ширина одного деления
+  let best = null;
+  niceSteps().forEach((d) => {
+    const segL = d / mpu;
+    if (segL < minSeg) return;
+    const n = Math.min(MAX_SEG, Math.floor(maxL / segL));
+    if (n < 2) return;
+    const D = n * d;
+    if (!best || D > best.D || (D === best.D && n > best.n)) best = { d, n, D };
+  });
+  if (!best) { // область слишком мала — берём минимально возможное
+    const d = niceSteps().find((x) => x / mpu >= fs * 2) || niceSteps()[0];
+    best = { d, n: 2, D: d * 2 };
+  }
+  const { d, n, D } = best, L = D / mpu, segL = d / mpu;
+  const unit = D >= 1000 ? 'км' : 'м', kk = D >= 1000 ? 1000 : 1;
+  const fmt = (v) => String(+(v / kk).toFixed(2));
+  const labels = [];
+  for (let i = 0; i <= n; i++) labels.push(i === n ? fmt(i * d) + ' ' + unit : fmt(i * d));
+  const wMax = Math.max.apply(null, labels.map((t) => tw(t, fs, fam, st)));
+  let stride = Math.max(1, Math.ceil((wMax + fs * 0.4) / segL));
+  while (stride < n && n % stride !== 0) stride++;
+  const x0 = Math.max(tw(labels[n], fs, fam, st) / 2, tw('0', fs, fam, st) / 2) + 1;
+  const th = fs * 0.7, P = [];
+  if (S.scale.tpl === 0) {
+    P.push({ t: 'line', x1: x0, y1: th, x2: x0 + L, y2: th, stroke: col, sw: 2, dash: null });
+    for (let i = 0; i <= n; i++) {
+      const h = i % stride === 0 ? th : th * 0.6;
+      P.push({ t: 'rect', x: x0 + segL * i - 1, y: th - h, w: 2, h, fill: col, fillOp: 1, stroke: null, sw: 0, rx: 0, dash: null });
+    }
+  } else {
+    const bh = fs * 0.55;
+    for (let i = 0; i < n; i++) {
+      P.push({ t: 'rect', x: x0 + segL * i, y: th - bh, w: segL, h: bh, fill: i % 2 === 0 ? col : '#ffffff', fillOp: 1, stroke: col, sw: 1, rx: 0, dash: null });
+    }
+  }
+  for (let i = 0; i <= n; i++) {
+    if (i % stride !== 0) continue;
+    const cx = x0 + segL * i;
+    P.push({ t: 'text', x: cx - tw(labels[i], fs, fam, st) / 2, y: th + fs * 0.25, text: labels[i], size: fs, family: fam, style: st, fill: col });
+  }
+  return { prims: P, w: x0 * 2 + L, h: th + fs * 0.25 + fs * 1.25, D, n };
+}
+
+// =====================================================================
+// Рендер примитивов в SVG (предпросмотр)
+// =====================================================================
+function renderPrims(prims) {
+  return prims.map((p) => {
+    const fill = p.fill ? ' fill="' + p.fill + '" fill-opacity="' + (p.fillOp == null ? 1 : p.fillOp) + '"' : ' fill="none"';
+    const stroke = p.stroke && p.sw > 0 ? ' stroke="' + p.stroke + '" stroke-width="' + p.sw + '"' + (p.dash ? ' stroke-dasharray="' + p.dash.join(' ') + '"' : '') : '';
+    if (p.t === 'rect') return '<rect x="' + p.x + '" y="' + p.y + '" width="' + p.w + '" height="' + p.h + '" rx="' + (p.rx || 0) + '"' + fill + stroke + '/>';
+    if (p.t === 'ellipse') return '<ellipse cx="' + (p.x + p.w / 2) + '" cy="' + (p.y + p.h / 2) + '" rx="' + p.w / 2 + '" ry="' + p.h / 2 + '"' + fill + stroke + '/>';
+    if (p.t === 'tri') return '<polygon points="' + (p.x + p.w / 2) + ',' + p.y + ' ' + (p.x + p.w) + ',' + (p.y + p.h) + ' ' + p.x + ',' + (p.y + p.h) + '"' + fill + stroke + '/>';
+    if (p.t === 'line') return '<line x1="' + p.x1 + '" y1="' + p.y1 + '" x2="' + p.x2 + '" y2="' + p.y2 + '" stroke="' + p.stroke + '" stroke-width="' + p.sw + '"' + (p.dash ? ' stroke-dasharray="' + p.dash.join(' ') + '"' : '') + '/>';
+    if (p.t === 'text') return '<text x="' + p.x + '" y="' + (p.y + p.size * 0.99) + '" font-family="' + esc(p.family) + ', sans-serif" font-size="' + p.size + '" font-weight="' + (/bold/i.test(p.style) ? 700 : 400) + '" font-style="' + (/italic/i.test(p.style) ? 'italic' : 'normal') + '" fill="' + p.fill + '">' + esc(p.text) + '</text>';
+    if (p.t === 'svg') return '<svg x="' + p.x + '" y="' + p.y + '" width="' + p.w + '" height="' + p.h + '" viewBox="0 0 ' + p.w + ' ' + p.h + '" overflow="visible">' + p.inner + '</svg>';
+    return '';
+  }).join('');
+}
+function miniSvg(nat, w, h) {
+  return '<svg width="' + w + '" height="' + h + '" viewBox="-4 -4 ' + (nat.w + 8) + ' ' + (nat.h + 8) + '">' + renderPrims(nat.prims) + '</svg>';
+}
+
+// =====================================================================
+// Элементы, области, задания для Figma
+// =====================================================================
+function keysInUse() {
+  const k = [];
+  if (S.useTitle && S.mapTitle.text.trim()) k.push('title');
+  if (S.sel.size > 0) k.push('legend');
+  if (S.useNorth) k.push('north');
+  if (S.useScale) k.push('scale');
+  return k;
+}
+function absOf(k) {
+  const r = S.areasRel[k], m = S.mapRect;
+  return { x: m.x + r.x * m.w, y: m.y + r.y * m.h, w: r.w * m.w, h: r.h * m.h };
+}
+function naturalOf(key, area) {
+  if (key === 'legend') return buildLegend();
+  if (key === 'title') return buildTitle();
+  if (key === 'north') return buildNorth();
+  return buildScale(area);
+}
+function jobFor(key) {
+  const area = absOf(key), nat = naturalOf(key, area);
+  const pl = placeIn(area, nat, key === 'scale' ? 'none' : 'fit', (key === 'legend' || key === 'title') ? 'tl' : 'c');
+  return { job: { key, name: NAMES[key], x: pl.x, y: pl.y, w: pl.w, h: pl.h, prims: scalePrims(nat.prims, pl.s) }, s: pl.s, nat };
+}
+function sendGhost(key) { post({ type: 'ghost', job: jobFor(key).job }); }
+
+// =====================================================================
+// Предпросмотр
+// =====================================================================
+function renderBoard(interactive) {
+  const m = S.mapRect, pad = Math.max(m.w, m.h) * 0.08, hs = Math.max(m.w, m.h) * 0.012;
+  let body = '<image href="' + S.mapUrl + '" x="' + m.x + '" y="' + m.y + '" width="' + m.w + '" height="' + m.h + '" preserveAspectRatio="none" style="pointer-events:none"/>' +
+    '<rect x="' + m.x + '" y="' + m.y + '" width="' + m.w + '" height="' + m.h + '" fill="none" stroke="#999" stroke-width="1" vector-effect="non-scaling-stroke" style="pointer-events:none"/>';
+  if (interactive) {
+    keysInUse().forEach((k) => {
+      const r = jobFor(k), a = absOf(k);
+      body += '<g style="pointer-events:none">' + renderPrims(r.job.prims.map((p) => offsetPrim(p, r.job))) + '</g>';
+      body += '<rect data-k="' + k + '" data-h="move" x="' + a.x + '" y="' + a.y + '" width="' + a.w + '" height="' + a.h + '" fill="rgba(13,153,255,0.07)" stroke="#0d99ff" stroke-width="1.5" stroke-dasharray="6 4" vector-effect="non-scaling-stroke" style="cursor:move"/>';
+      [['nw', a.x, a.y], ['ne', a.x + a.w, a.y], ['sw', a.x, a.y + a.h], ['se', a.x + a.w, a.y + a.h]].forEach((h) => {
+        body += '<rect data-k="' + k + '" data-h="' + h[0] + '" x="' + (h[1] - hs / 2) + '" y="' + (h[2] - hs / 2) + '" width="' + hs + '" height="' + hs + '" fill="#fff" stroke="#0d99ff" stroke-width="1.5" vector-effect="non-scaling-stroke" style="cursor:' + (h[0] === 'nw' || h[0] === 'se' ? 'nwse' : 'nesw') + '-resize"/>';
+      });
+    });
+  }
+  return '<svg viewBox="' + (m.x - pad) + ' ' + (m.y - pad) + ' ' + (m.w + 2 * pad) + ' ' + (m.h + 2 * pad) + '" style="background:#fff;width:100%;height:100%;touch-action:none;user-select:none">' + body + '</svg>';
+}
+
+function updatePreview() {
+  const el = $('#preview');
+  if (S.step === 1 || (S.step === 2 && !S.mapRect)) {
+    el.innerHTML = S.mapUrl ? '<img src="' + S.mapUrl + '" style="object-fit:contain;box-shadow:0 2px 12px #0003">' : '<div class="hint">Здесь появится карта из QGIS</div>';
+  } else if (S.step === 2) {
+    el.innerHTML = renderBoard(false);
+  } else if (S.step === 3 || S.step === 4) {
+    const items = [];
+    if (S.useTitle && S.mapTitle.text.trim()) items.push(buildTitle());
+    items.push(buildLegend());
+    if (S.useNorth) items.push(buildNorth());
+    if (S.useScale) items.push(buildScale());
+    let y = 0, W = 0, body = '';
+    items.forEach((it) => { body += '<g transform="translate(0,' + y + ')">' + renderPrims(it.prims) + '</g>'; y += it.h + 24; W = Math.max(W, it.w); });
+    el.innerHTML = '<svg viewBox="-12 -12 ' + (W + 24) + ' ' + y + '" style="background:#fff;border-radius:6px;width:100%;height:100%">' + body + '</svg>';
+  } else {
+    el.innerHTML = renderBoard(true);
+    renderStatus();
+  }
+}
+
+function renderStatus() {
+  const box = $('#s5info'); if (!box) return;
+  let h = '';
+  keysInUse().forEach((k) => {
+    const r = jobFor(k);
+    if (k === 'legend' || k === 'title') {
+      const fs = (k === 'legend' ? S.cfg.fontSize : 32) * r.s;
+      h += NAMES[k] + ': шрифт ≈ ' + fs.toFixed(1) + ' px' + (fs < 8 ? ' <span class="warn">(мелковато — увеличьте рамку)</span>' : '') + '<br>';
+    } else if (k === 'scale') {
+      h += 'Линейка: ' + (r.nat.D >= 1000 ? r.nat.D / 1000 + ' км' : r.nat.D + ' м') + ', делений: ' + r.nat.n + '<br>';
+    }
+  });
+  box.innerHTML = h || 'Нет выбранных элементов';
+}
+
+// перетаскивание рамок на предпросмотре
+let drag = null;
+function toSvg(e) {
+  const svg = $('#preview svg'), pt = svg.createSVGPoint();
+  pt.x = e.clientX; pt.y = e.clientY;
+  return pt.matrixTransform(svg.getScreenCTM().inverse());
+}
+$('#preview').addEventListener('pointerdown', (e) => {
+  if (S.step !== 5) return;
+  const t = e.target.closest ? e.target.closest('[data-k]') : null;
+  if (!t) return;
+  drag = { k: t.dataset.k, mode: t.dataset.h, start: toSvg(e), orig: Object.assign({}, S.areasRel[t.dataset.k]) };
+  e.preventDefault();
+});
+window.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  const p = toSvg(e), o = drag.orig, MIN = 0.03, LO = -0.08, HI = 1.08;
+  const dx = (p.x - drag.start.x) / S.mapRect.w, dy = (p.y - drag.start.y) / S.mapRect.h;
+  const r = Object.assign({}, o), md = drag.mode;
+  if (md === 'move') {
+    r.x = clamp(o.x + dx, LO, HI - o.w); r.y = clamp(o.y + dy, LO, HI - o.h);
+  } else {
+    if (md.indexOf('w') >= 0) { r.x = clamp(o.x + dx, LO, o.x + o.w - MIN); r.w = o.x + o.w - r.x; }
+    if (md.indexOf('e') >= 0) { r.w = clamp(o.w + dx, MIN, HI - o.x); }
+    if (md.indexOf('n') >= 0) { r.y = clamp(o.y + dy, LO, o.y + o.h - MIN); r.h = o.y + o.h - r.y; }
+    if (md.indexOf('s') >= 0) { r.h = clamp(o.h + dy, MIN, HI - o.y); }
+  }
+  S.areasRel[drag.k] = r;
+  updatePreview();
+});
+window.addEventListener('pointerup', () => {
+  if (!drag) return;
+  const k = drag.k; drag = null;
+  sendGhost(k);
+});
+
+// =====================================================================
+// Стили оформления (пресеты): оформление + расположение
+// =====================================================================
+function presetBar() {
+  return '<div class="box"><b>Сохранённые стили</b>' +
+    '<div class="row"><select id="presetSel"><option value="">— выбрать —</option>' + S.presets.map((p) => '<option value="' + esc(p.name) + '">' + esc(p.name) + '</option>').join('') + '</select>' +
+    '<button id="presetApply">Применить</button><button id="presetDel">Удалить</button></div>' +
+    '<div class="row"><input type="text" id="presetName" placeholder="Название нового стиля"><button id="presetSave">Сохранить</button></div>' +
+    '<div class="hint" style="margin:0">В стиль входят оформление, шаблоны и расположение элементов на карте.</div></div>';
+}
+function bindPresetBar() {
+  const sel = $('#presetSel'); if (!sel) return;
+  $('#presetApply').addEventListener('click', () => {
+    const p = S.presets.find((x) => x.name === sel.value); if (!p) return msg('Выберите стиль в списке', 'err');
+    applyPreset(p); msg('Стиль «' + p.name + '» применён', 'ok');
+  });
+  $('#presetDel').addEventListener('click', () => {
+    if (!sel.value) return;
+    S.presets = S.presets.filter((x) => x.name !== sel.value);
+    post({ type: 'presets-set', list: S.presets }); renderPanel(); msg('Стиль удалён');
+  });
+  $('#presetSave').addEventListener('click', () => {
+    const name = $('#presetName').value.trim(); if (!name) return msg('Введите название стиля', 'err');
+    const p = JSON.parse(JSON.stringify({
+      name, cfg: S.cfg, north: S.north, scale: S.scale, titleColor: S.mapTitle.color,
+      useTitle: S.useTitle, useNorth: S.useNorth, useScale: S.useScale, areasRel: S.areasRel,
+    }));
+    S.presets = S.presets.filter((x) => x.name !== name).concat([p]);
+    post({ type: 'presets-set', list: S.presets }); renderPanel(); msg('Стиль «' + name + '» сохранён', 'ok');
+  });
+}
+function applyPreset(p) {
+  S.cfg = Object.assign({}, S.cfg, p.cfg);
+  S.north = Object.assign({}, p.north); S.scale = Object.assign({}, p.scale);
+  S.mapTitle.color = p.titleColor || S.mapTitle.color;
+  S.useTitle = p.useTitle; S.useNorth = p.useNorth; S.useScale = p.useScale;
+  S.areasRel = Object.assign(DEFAULT_AREAS(), JSON.parse(JSON.stringify(p.areasRel)));
+  renderPanel(); updatePreview(); updateButtons();
+}
+
+// =====================================================================
+// Панели шагов
+// =====================================================================
+function msg(text, kind) { const m = $('#msg'); m.textContent = text || ''; m.className = kind || ''; }
+function field(label, inner) { return '<div class="row"><label>' + label + '</label>' + inner + '</div>'; }
+function num(path, v, min, max, step) { return '<input type="number" data-path="' + path + '" value="' + v + '" min="' + min + '" max="' + max + '" step="' + (step || 1) + '">'; }
+function colorIn(path, v) { return '<input type="color" data-path="' + path + '" value="' + v + '">'; }
+function selectIn(path, v, opts) { return '<select data-path="' + path + '">' + opts.map((o) => '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(v) ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select>'; }
+
+function setPath(path, val) {
+  const parts = path.split('.'); let o = S;
+  for (let i = 0; i < parts.length - 1; i++) o = o[parts[i]];
+  o[parts[parts.length - 1]] = val;
+}
+function bindInputs() {
+  document.querySelectorAll('#panel [data-path]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const v = el.type === 'number' ? parseFloat(el.value) : el.type === 'checkbox' ? el.checked : el.value;
+      if (el.type === 'number' && isNaN(v)) return;
+      setPath(el.dataset.path, v);
+      if (el.dataset.path === 'cfg.fontFamily') fillStyles();
+      updatePreview(); updateButtons();
+    });
+  });
+}
+function fillStyles() {
+  const sel = $('#fontStyle'); if (!sel) return;
+  const styles = S.fonts[S.cfg.fontFamily] || ['Regular'];
+  if (styles.indexOf(S.cfg.fontStyle) < 0) S.cfg.fontStyle = styles[0];
+  sel.innerHTML = styles.map((s) => '<option' + (s === S.cfg.fontStyle ? ' selected' : '') + '>' + esc(s) + '</option>').join('');
+}
+function selInfoHtml() {
+  const s = S.selection;
+  return s ? 'Выделено: <b>' + esc(s.name) + '</b> (' + Math.round(s.w) + ' × ' + Math.round(s.h) + ')' : '<span class="warn">Ничего не выделено на холсте</span>';
+}
+function onSelection() {
+  document.querySelectorAll('.selInfo').forEach((e) => { e.innerHTML = selInfoHtml(); });
+  document.querySelectorAll('[data-needsel]').forEach((b) => { b.disabled = !S.selection; });
+}
+
+function renderPanel() {
+  const p = $('#panel');
+  if (S.step === 1) {
+    p.innerHTML = '<h3>Загрузите файл из QGIS</h3><p class="hint">Файл .mapfig создаётся скриптом export_mapfig.py из выбранного макета QGIS. Внутри — карта и данные слоёв.</p>' +
+      '<input type="file" id="file" accept=".mapfig,.zip">' +
+      (S.manifest ? '<div class="box"><b>Файл загружен</b><br>Макет: ' + esc(S.manifest.title || '—') + '<br>Слоёв: ' + S.layers.length + '<br>Размер карты: ' + S.img.w + ' × ' + S.img.h + ' px' + (S.segments ? '<br>Векторных слоёв: ' + S.segments.filter((x) => x.kind === 'vector').length : '') + '<br>CRS: ' + esc(S.manifest.crs || '—') + '<br>Масштаб ≈ 1:' + Math.round(S.manifest.scaleDenominator || 0) +
+        ((S.manifest.warnings || []).length ? '<br><span class="warn">' + S.manifest.warnings.map(esc).join('<br>') + '</span>' : '') + '</div>' : '');
+    $('#file').addEventListener('change', (e) => e.target.files[0] && loadFile(e.target.files[0]));
+  } else if (S.step === 2) {
+    p.innerHTML = '<h3>Область для карты</h3><p class="hint">Выделите на холсте фрейм, слайд или прямоугольник. Карта впишется целиком, без обрезки.</p>' +
+      '<div class="box selInfo"></div><button id="fit" data-needsel class="primary">Вписать карту в выделение</button>' +
+      '<div id="fitRes" class="box">' + (S.mapRect ? '<span class="ok">Карта размещена (полупрозрачная копия на холсте).</span>' : 'Область ещё не задана.') + '</div>' +
+      (S.segments ? '<div class="box"><label class="layer"><input type="checkbox" data-path="useSegments"' + (S.useSegments ? ' checked' : '') + '>Собрать карту по слоям</label>' +
+        '<div class="hint" style="margin:0">Векторные слои станут отдельными объектами в Figma — их можно перекрашивать и править. Слои снизу вверх:<br>' +
+        S.segments.map((x) => (x.kind === 'vector' ? '◆ ' : '▢ ') + esc(x.name)).join('<br>') + '</div></div>' : '');
+    bindInputs();
+    $('#fit').addEventListener('click', () => {
+      S.mapRect = contain(S.selection, S.img.w, S.img.h);
+      post({ type: 'ghost', job: { key: 'map', name: 'Карта', x: S.mapRect.x, y: S.mapRect.y, w: S.mapRect.w, h: S.mapRect.h } });
+      $('#fitRes').innerHTML = '<span class="ok">Карта размещена (полупрозрачная копия на холсте).</span>';
+      updatePreview(); updateButtons();
+    });
+  } else if (S.step === 3) {
+    let html = presetBar() +
+      '<h3>Название карты</h3>' +
+      '<label class="layer"><input type="checkbox" data-path="useTitle"' + (S.useTitle ? ' checked' : '') + '>Добавить название</label>' +
+      '<div class="row"><input type="text" data-path="mapTitle.text" placeholder="Например: Схема озеленения района" value="' + esc(S.mapTitle.text) + '"></div>' +
+      '<h3 style="margin-top:14px">Слои для легенды</h3><div class="row"><button id="all">Выбрать все</button><button id="none">Снять все</button></div><div id="layers">';
+    let lastGrp = null;
+    S.layers.forEach((l) => {
+      const g = (l.groupPath || []).join(' / ');
+      if (g !== lastGrp) { if (g) html += '<div class="grp">' + esc(g) + '</div>'; lastGrp = g; }
+      const sw = miniSvg({ prims: symbolPrims(l.items[0].style, l.geometryType, 0, 0, 24, 16, Object.assign({}, S.cfg, { symH: 14, symW: 24 })), w: 24, h: 16 }, 24, 16);
+      html += '<label class="layer"><input type="checkbox" data-lid="' + esc(l.id) + '"' + (S.sel.has(l.id) ? ' checked' : '') + '>' + sw +
+        '<span class="nm">' + esc(l.name) + '</span><span class="tp">' + ({ polygon: 'полигон', line: 'линия', point: 'точка' }[l.geometryType]) + (l.items.length > 1 ? ' · ' + l.items.length + ' кл.' : '') + '</span></label>';
+    });
+    html += '</div><h4>Элементы карты</h4>' +
+      '<label class="layer"><input type="checkbox" data-path="useNorth"' + (S.useNorth ? ' checked' : '') + '>Стрелка на север</label>' +
+      '<label class="layer"><input type="checkbox" data-path="useScale"' + (S.useScale ? ' checked' : '') + '>Масштабная линейка</label>';
+    p.innerHTML = html;
+    p.querySelectorAll('[data-lid]').forEach((c) => c.addEventListener('change', () => { c.checked ? S.sel.add(c.dataset.lid) : S.sel.delete(c.dataset.lid); updatePreview(); updateButtons(); }));
+    $('#all').addEventListener('click', () => { S.layers.forEach((l) => S.sel.add(l.id)); renderPanel(); updatePreview(); updateButtons(); });
+    $('#none').addEventListener('click', () => { S.sel.clear(); renderPanel(); updatePreview(); updateButtons(); });
+    bindInputs(); bindPresetBar();
+  } else if (S.step === 4) {
+    const c = S.cfg, fams = Object.keys(S.fonts).sort();
+    let html = presetBar() + '<h3>Оформление</h3>' +
+      field('Шрифт', selectIn('cfg.fontFamily', c.fontFamily, fams.map((f) => [f, f]))) +
+      field('Начертание', '<select id="fontStyle" data-path="cfg.fontStyle"></select>') +
+      field('Размер текста', num('cfg.fontSize', c.fontSize, 6, 48)) +
+      field('Цвет текста', colorIn('cfg.textColor', c.textColor));
+    if (S.useTitle) html += field('Цвет названия', colorIn('mapTitle.color', S.mapTitle.color));
+    html += '<h4>Легенда</h4>' +
+      field('Заголовок', '<input type="text" data-path="cfg.title" value="' + esc(c.title) + '">') +
+      field('Размер заголовка', num('cfg.titleSize', c.titleSize, 8, 60)) +
+      field('Полигон', selectIn('cfg.polyShape', c.polyShape, [['rect', 'Прямоугольник'], ['square', 'Квадрат'], ['rounded', 'Скруглённый']])) +
+      field('Точка', selectIn('cfg.pointShape', c.pointShape, [['source', 'Как в QGIS'], ['circle', 'Круг'], ['square', 'Квадрат'], ['triangle', 'Треугольник']])) +
+      field('Ширина знака', num('cfg.symW', c.symW, 10, 100)) +
+      field('Высота знака', num('cfg.symH', c.symH, 6, 60)) +
+      field('Толщина линий ×', num('cfg.lineK', c.lineK, 0.3, 5, 0.1)) +
+      field('Цвет фона', colorIn('cfg.bg', c.bg)) +
+      field('Прозрачность', num('cfg.bgOpacity', c.bgOpacity, 0, 1, 0.05)) +
+      field('Скругление', num('cfg.radius', c.radius, 0, 60)) +
+      field('Отступ', num('cfg.pad', c.pad, 0, 60));
+    if (S.useNorth) html += '<h4>Стрелка на север</h4><div class="tpls" id="northTpls"></div>' + field('Цвет', colorIn('north.color', S.north.color));
+    if (S.useScale) html += '<h4>Масштабная линейка</h4><div class="tpls" id="scaleTpls"></div>' + field('Цвет', colorIn('scale.color', S.scale.color));
+    p.innerHTML = html;
+    fillStyles(); bindInputs(); bindPresetBar();
+    const tplRow = (id, which, count, make) => {
+      const box = $(id); if (!box) return;
+      const draw = () => {
+        box.innerHTML = '';
+        for (let i = 0; i < count; i++) {
+          const d = document.createElement('div');
+          d.className = 'tpl' + (S[which].tpl === i ? ' sel' : '');
+          d.innerHTML = make(i);
+          d.addEventListener('click', () => { S[which].tpl = i; draw(); updatePreview(); });
+          box.appendChild(d);
+        }
+      };
+      draw();
+    };
+    tplRow('#northTpls', 'north', NORTH.length, (i) => miniSvg(buildNorth(i, '#222222'), 48, 72));
+    tplRow('#scaleTpls', 'scale', 2, (i) => { const keep = S.scale.tpl; S.scale.tpl = i; const n = buildScale({ w: 200, h: 36 }); S.scale.tpl = keep; return miniSvg(n, 120, 40); });
+  } else if (S.step === 5) {
+    p.innerHTML = presetBar() + '<h3>Расположение</h3>' +
+      '<p class="hint">Перетаскивайте рамки на карте слева, углы меняют размер. Элемент вписывается в рамку вместе со шрифтами. Расположение сохраняется в стиле — удобно для серии карт.</p>' +
+      '<div id="s5info" class="box"></div><button id="resetAreas">Сбросить расположение</button>' +
+      '<p class="hint" style="margin-top:12px">После создания всё лежит в одной группе. Изменить размер карты можно любым способом: потянуть группу «Карта из QGIS» за угол или использовать Scale (K). Затем выделите группу и запустите Plugins → «Обновить масштаб выделенной карты»: легенда, стрелка, название и карта подгонятся, а линейка пересчитается.</p>';
+    $('#resetAreas').addEventListener('click', () => { S.areasRel = DEFAULT_AREAS(); keysInUse().forEach(sendGhost); updatePreview(); });
+    bindPresetBar();
+    keysInUse().forEach(sendGhost);
+  }
+  onSelection();
+}
+
+// =====================================================================
+// Навигация
+// =====================================================================
+function renderStepper() {
+  $('#stepper').innerHTML = STEPS.map((s, i) => '<div class="st' + (S.step === i + 1 ? ' active' : S.step > i + 1 ? ' done' : '') + '">' + s + '</div>').join('');
+}
+function canNext() {
+  if (S.step === 1) return !!S.manifest;
+  if (S.step === 2) return !!S.mapRect;
+  if (S.step === 3) return keysInUse().length > 0;
+  return true;
+}
+function updateButtons() {
+  $('#back').style.visibility = S.step > 1 ? 'visible' : 'hidden';
+  $('#next').textContent = S.step === 5 ? 'Создать в Figma' : 'Далее';
+  $('#next').disabled = !canNext();
+}
+function go(n) {
+  if (S.step === 5 && n < 5) post({ type: 'clear-ghosts', keys: ['title', 'legend', 'north', 'scale'] });
+  if (n === 1) post({ type: 'clear-ghosts' });
+  S.step = n; msg('');
+  renderStepper(); renderPanel(); updatePreview(); updateButtons();
+}
+$('#back').addEventListener('click', () => go(S.step - 1));
+$('#next').addEventListener('click', () => {
+  if (S.step < 5) return go(S.step + 1);
+  const keys = keysInUse();
+  const mapJob = { key: 'map', name: 'Карта', x: S.mapRect.x, y: S.mapRect.y, w: S.mapRect.w, h: S.mapRect.h };
+  if (S.segments && S.useSegments) {
+    try {
+      mapJob.segments = S.segments.map((sg) => sg.kind === 'vector'
+        ? { kind: 'vector', name: sg.name, blend: sg.blend, svg: normSvg(sg.svg, S.mapRect.w, S.mapRect.h) }
+        : { kind: 'raster', name: sg.name, blend: sg.blend, bytes: sg.bytes });
+    } catch (err) { return msg(err.message, 'err'); }
+    mapJob.bg = S.manifest.background; mapJob.bgAlpha = S.manifest.backgroundAlpha;
+  }
+  const jobs = [mapJob];
+  keys.forEach((k) => jobs.push(jobFor(k).job));
+  const state = {
+    v: 1, mapW0: S.mapRect.w, mapH0: S.mapRect.h,
+    mpp: S.manifest.metersPerPixel, imgW: S.img.w,
+    font: { family: S.cfg.fontFamily, style: S.cfg.fontStyle },
+    scale: { tpl: S.scale.tpl, color: S.scale.color },
+    hasBar: keys.indexOf('scale') >= 0, barRel: S.areasRel.scale,
+  };
+  msg('Создаю…'); $('#next').disabled = true;
+  post({ type: 'build', jobs, state });
+});
+
+// =====================================================================
+// Загрузка файла
+// =====================================================================
+async function loadFile(file) {
+  try {
+    msg('Читаю файл…');
+    const files = await readZip(await file.arrayBuffer());
+    const dec = (n) => { if (!files[n]) throw new Error('В архиве нет файла ' + n); return JSON.parse(new TextDecoder().decode(files[n])); };
+    const manifest = dec('manifest.json'), layersJ = dec('layers.json');
+    if (manifest.formatVersion !== 1) throw new Error('Неподдерживаемая версия формата: ' + manifest.formatVersion);
+    const imgName = manifest.mapImage || 'map.png';
+    if (!files[imgName]) throw new Error('В архиве нет изображения карты ' + imgName);
+    if (!Array.isArray(layersJ.layers)) throw new Error('layers.json: нет списка layers');
+    const url = URL.createObjectURL(new Blob([files[imgName]], { type: 'image/png' }));
+    const dims = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res({ w: im.naturalWidth, h: im.naturalHeight }); im.onerror = () => rej(new Error('Не удалось прочитать изображение карты')); im.src = url; });
+    if (S.mapUrl) URL.revokeObjectURL(S.mapUrl);
+    Object.assign(S, { manifest, mapUrl: url, mapBytes: files[imgName], img: dims, mapRect: null });
+    S.layers = layersJ.layers.filter((l) => l.items && l.items.length);
+    S.sel = new Set(S.layers.map((l) => l.id));
+    S.mapTitle.text = manifest.title || '';
+    S.segments = null; S.useSegments = false;
+    if (Array.isArray(manifest.segments) && manifest.segments.length) {
+      S.segments = manifest.segments.map((sg) => {
+        if (!files[sg.file]) throw new Error('В архиве нет файла ' + sg.file);
+        return sg.kind === 'vector'
+          ? { kind: 'vector', name: sg.name, blend: sg.blend, svg: new TextDecoder().decode(files[sg.file]) }
+          : { kind: 'raster', name: sg.name, blend: sg.blend, bytes: files[sg.file] };
+      });
+      S.useSegments = true;
+    }
+    post({ type: 'set-map', bytes: S.mapBytes });
+    post({ type: 'clear-ghosts' });
+    renderPanel(); updatePreview(); updateButtons();
+    msg('Файл загружен', 'ok');
+  } catch (e) {
+    msg(e.message || String(e), 'err');
+  }
+}
+
+// =====================================================================
+// Сообщения из main
+// =====================================================================
+onmessage = (e) => {
+  const m = e.data && e.data.pluginMessage; if (!m) return;
+  if (m.type === 'selection') { S.selection = m.info; onSelection(); }
+  else if (m.type === 'fonts') { S.fonts = Object.assign({ Inter: ['Regular', 'Bold'] }, m.styles); if (S.step === 4) renderPanel(); }
+  else if (m.type === 'presets') { S.presets = m.list || []; if (S.step >= 3) renderPanel(); }
+  else if (m.type === 'warn') msg(m.warns.join(' · '), 'err');
+  else if (m.type === 'error') { msg(m.text, 'err'); updateButtons(); }
+  else if (m.type === 'done') { msg('Готово! Всё лежит в группе «Карта из QGIS».' + (m.warns.length ? ' ' + m.warns.join(' · ') : ''), 'ok'); $('#next').disabled = false; }
+  else if (m.type === 'refit-bar') {
+    // команда «Обновить масштаб»: пересчитать линейку под новый размер карты
+    const st = m.state;
+    S.manifest = { metersPerPixel: st.mpp, mapRotation: 0 };
+    S.img = { w: st.imgW, h: 1 };
+    S.mapRect = { x: 0, y: 0, w: m.mapW, h: 1 };
+    S.cfg.fontFamily = st.font.family; S.cfg.fontStyle = st.font.style;
+    S.scale = st.scale;
+    S.barFontK = Math.pow(m.k0, -0.3); // подписи линейки масштабируются мягче карты → при увеличении карты делений становится больше
+    const nat = buildScale(m.area);
+    const pl = placeIn(m.area, nat, 'none', 'c');
+    post({ type: 'refit-bar-job', job: { key: 'scale', name: NAMES.scale, x: pl.x, y: pl.y, w: pl.w, h: pl.h, prims: nat.prims } });
+  }
+};
+
+renderStepper(); renderPanel(); updatePreview(); updateButtons();
+post({ type: 'init' });
+</script>
+</body>
+</html>
